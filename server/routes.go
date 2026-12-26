@@ -39,6 +39,7 @@ import (
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/internal/proxy"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
@@ -114,6 +115,7 @@ type Server struct {
 	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
+	metrics       metrics.Metrics
 }
 
 func init() {
@@ -284,11 +286,17 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
+	req := metrics.FromContext(ctx)
+	ready := req.Wait()
+	defer ready()
 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
 	case err = <-errCh:
+		if ctx.Err() == nil && !errors.Is(err, ErrMaxQueue) {
+			req.ModelLoadFailed()
+		}
 		return nil, nil, nil, err
 	case <-ctx.Done():
 		return nil, nil, nil, ctx.Err()
@@ -384,6 +392,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" {
+		metrics.FromContext(c.Request.Context()).Discard()
 		if disabled, _ := internalcloud.Status(); disabled {
 			c.JSON(http.StatusForbidden, gin.H{"error": internalcloud.DisabledError(cloudErrRemoteInferenceUnavailable)})
 			return
@@ -796,6 +805,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				},
 				Logprobs: toAPILogprobs(cr.Logprobs),
 			}
+			measureResponse(ctx, cr.Done, res.Metrics)
 
 			if builtinParser != nil {
 				content, thinking, toolCalls, err := builtinParser.Add(cr.Content, cr.Done)
@@ -1423,6 +1433,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
+	metrics.FromContext(ctx).Done(int(totalTokens), 0, 0, 0)
 	resp := api.EmbedResponse{
 		Model:           req.Model,
 		Embeddings:      embeddings,
@@ -1493,13 +1504,14 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 		return
 	}
 
-	embedding, _, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
+	embedding, tokenCount, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
 	if err != nil {
 		s.sched.expireRunnersForRuntimeOOM(m, err)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": strings.TrimSpace(err.Error())})
 		return
 	}
 
+	metrics.FromContext(c.Request.Context()).Done(tokenCount, 0, 0, 0)
 	var e []float64
 	for _, v := range embedding {
 		e = append(e, float64(v))
@@ -2442,7 +2454,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.Use(
 		// Abort after Logger finishes and outside Recovery so net/http sees ErrAbortHandler.
 		abortInterruptedCloudResponse,
-		gin.Logger(),
+		gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/metrics"}}),
 		gin.Recovery(),
 		cors.New(corsConfig),
 		allowedHostsMiddleware(s.addr),
@@ -2454,6 +2466,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.HEAD("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
 	r.GET("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
 	r.GET("/api/status", s.StatusHandler)
+	r.GET("/metrics", s.MetricsHandler)
 	// Codex uses this existing Ollama listener for both native and Ollama
 	// models. The proxy selects the upstream per request.
 	r.Any(proxy.CodexDesktopPathPrefix+"/*path", gin.WrapH(codexDesktopProxy))
@@ -2484,30 +2497,31 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.GET("/api/experimental/model-recommendations", s.ModelRecommendationsExperimentalHandler)
 
 	// Inference
+	inference := r.Group("", s.measureRequest)
 	r.GET("/api/ps", s.PsHandler)
-	r.POST("/api/generate", s.withInferenceRequestLogging("/api/generate", s.GenerateHandler)...)
-	r.POST("/api/chat", s.withInferenceRequestLogging("/api/chat", s.ChatHandler)...)
-	r.POST("/api/embed", s.EmbedHandler)
-	r.POST("/api/embeddings", s.EmbeddingsHandler)
-	r.POST("/v1/systemone", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), s.SystemOneHandler)
+	inference.POST("/api/generate", s.withInferenceRequestLogging("/api/generate", s.GenerateHandler)...)
+	inference.POST("/api/chat", s.withInferenceRequestLogging("/api/chat", s.ChatHandler)...)
+	inference.POST("/api/embed", s.EmbedHandler)
+	inference.POST("/api/embeddings", s.EmbeddingsHandler)
+	inference.POST("/v1/systemone", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), s.SystemOneHandler)
 
 	// Inference (OpenAI compatibility)
 	// TODO(cloud-stage-a): apply Modelfile overlay deltas for local models with cloud
 	// parents on v1 request families while preserving this explicit :cloud passthrough.
-	r.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ChatMiddleware(lookupThinking), s.ChatHandler)...)
-	r.POST("/v1/completions", s.withInferenceRequestLogging("/v1/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.CompletionsMiddleware(), s.GenerateHandler)...)
-	r.POST("/v1/embeddings", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.EmbeddingsMiddleware(), s.EmbedHandler)
+	inference.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ChatMiddleware(lookupThinking), s.ChatHandler)...)
+	inference.POST("/v1/completions", s.withInferenceRequestLogging("/v1/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.CompletionsMiddleware(), s.GenerateHandler)...)
+	inference.POST("/v1/embeddings", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.EmbeddingsMiddleware(), s.EmbedHandler)
 	r.GET("/v1/models", middleware.ListMiddleware(), s.ListHandler)
 	r.GET("/v1/models/:model", cloudModelPathPassthroughMiddleware(cloudErrRemoteModelDetailsUnavailable), middleware.RetrieveMiddleware(), s.ShowHandler)
-	r.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ResponsesMiddleware(lookupThinking), s.ChatHandler)...)
-	r.POST("/v1/responses/compact", s.ResponsesCompactHandler)
+	inference.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ResponsesMiddleware(lookupThinking), s.ChatHandler)...)
+	inference.POST("/v1/responses/compact", s.ResponsesCompactHandler)
 	// OpenAI-compatible audio endpoints
-	r.POST("/v1/audio/transcriptions", s.TranscriptionHandler)
-	r.POST("/v1/audio/translations", s.TranslationHandler)
-	r.POST("/v1/audio/speech", s.SpeechHandler)
+	inference.POST("/v1/audio/transcriptions", s.TranscriptionHandler)
+	inference.POST("/v1/audio/translations", s.TranslationHandler)
+	inference.POST("/v1/audio/speech", s.SpeechHandler)
 
 	// Inference (Anthropic compatibility)
-	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)...)
+	inference.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)...)
 
 	return r, nil
 }
@@ -2709,6 +2723,7 @@ func streamResponse(c *gin.Context, ch chan any) {
 				if !ok {
 					status = http.StatusInternalServerError
 				}
+				metrics.FromContext(c.Request.Context()).Fail(status)
 
 				if !c.Writer.Written() {
 					c.Header("Content-Type", "application/json")
@@ -3085,6 +3100,7 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 				// Retain the original error for in-process chat callers.
 				c.Set(chatErrorKey, t)
 				status := chatError(c.Writer, t)
+				metrics.FromContext(c.Request.Context()).Fail(status.StatusCode)
 				c.JSON(status.StatusCode, gin.H{"error": status.ErrorMessage})
 				return
 			default:
@@ -3202,6 +3218,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" {
+		metrics.FromContext(c.Request.Context()).Discard()
 		if disabled, _ := internalcloud.Status(); disabled {
 			c.JSON(http.StatusForbidden, gin.H{"error": internalcloud.DisabledError(cloudErrRemoteInferenceUnavailable)})
 			return
@@ -3484,6 +3501,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				},
 				Logprobs: toAPILogprobs(r.Logprobs),
 			}
+			measureResponse(ctx, r.Done, res.Metrics)
 
 			if r.Done {
 				res.DoneReason = r.DoneReason.String()
@@ -3645,6 +3663,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 				},
 				Logprobs: toAPILogprobs(r.Logprobs),
 			}
+			measureResponse(c.Request.Context(), r.Done, res.Metrics)
 
 			if res.Message.Role == "" {
 				res.Message.Role = "assistant"
