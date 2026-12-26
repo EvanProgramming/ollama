@@ -166,7 +166,7 @@ func TestPieceCacheReuse(t *testing.T) {
 	long := &large.long[len(large.long)-1]
 	short.hi.Store(pieceWriting)
 	long.ready.Store(pieceWriting)
-	large.misfits.Store(1)
+	large.pressure.Store(1)
 
 	// A slow encoder is still writing when even the replacement fills up.
 	pc.replace(large)
@@ -174,9 +174,9 @@ func TestPieceCacheReuse(t *testing.T) {
 	if len(small.pairs) != initialPairs {
 		t.Fatal("cache did not start small after a reset")
 	}
-	small.misfits.Store(1)
+	small.pressure.Store(1)
 	pc.replace(small)
-	if pc.tables.Load() != small || small.misfits.Load() != 0 {
+	if pc.tables.Load() != small || small.pressure.Load() != 0 {
 		t.Fatal("expected to retry growth later")
 	}
 	if short.hi.Load() != pieceWriting || long.ready.Load() != pieceWriting {
@@ -185,7 +185,7 @@ func TestPieceCacheReuse(t *testing.T) {
 
 	large.release()
 	pc.replace(small)
-	if pc.tables.Load() != large || short.hi.Load() != 0 || long.ready.Load() != 0 || large.misfits.Load() != 0 {
+	if pc.tables.Load() != large || short.hi.Load() != 0 || long.ready.Load() != 0 || large.pressure.Load() != 0 {
 		t.Fatal("expected clean, reused tables")
 	}
 }

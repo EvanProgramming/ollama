@@ -67,12 +67,23 @@ func longSlot(hash, n uint64) (at, step uint64) {
 // Words up to 15 bytes use a packed key. Longer words and collisions
 // use the second table, with exact byte checks. Both arrays are pointer-free.
 type pieceTables struct {
-	pairs   piecePairs
-	long    []longEntry
-	mul     pieceKey     // random hash multipliers
-	misfits atomic.Int64 // lookups that found every slot taken
-	users   atomic.Int64
-	spare   *pieceTables // previous full-size tables, possibly still in use
+	pairs piecePairs
+	long  []longEntry
+	mul   pieceKey // random hash multipliers
+	// Lookups that found every slot taken. The small tables also count
+	// their entries here.
+	pressure atomic.Int64
+	users    atomic.Int64
+	spare    *pieceTables // previous full-size tables, possibly still in use
+}
+
+// limit is the pressure at which tables are replaced. The small ones grow
+// when a quarter full, because crowded tables slow every lookup down.
+func (t *pieceTables) limit() int64 {
+	if len(t.pairs) == initialPairs {
+		return initialPairs / 2
+	}
+	return fullPairs / 16
 }
 
 func newPieceTables() *pieceTables {
@@ -109,7 +120,7 @@ func (t *pieceTables) release() {
 	}
 }
 
-// Only the caller that reaches the misfit threshold replaces the tables.
+// Only the caller that reaches the limit replaces the tables.
 // Start small again after filling the large arrays. This lets other
 // encoders finish with them before we need to clear them for reuse.
 func (pc *pieceCache) replace(t *pieceTables) {
@@ -122,13 +133,13 @@ func (pc *pieceCache) replace(t *pieceTables) {
 		next = makePieceTables(fullPairs)
 	case t.spare.users.Load() != 0:
 		// Keep encoding with the small tables and retry on further pressure.
-		t.misfits.Store(0)
+		t.pressure.Store(0)
 		return
 	default:
 		next = t.spare
 		clear(next.pairs)
 		clear(next.long)
-		next.misfits.Store(0)
+		next.pressure.Store(0)
 		next.mul = pieceKey{rand.Uint64() | 1, rand.Uint64() | 1}
 	}
 	pc.tables.Store(next)
@@ -560,6 +571,7 @@ func (e *encoder) addPiece(c *pieceEntry, key pieceKey, s string, ids []int32) [
 		c.lo = key.lo
 		copy(c.ids[:], ids[old:])
 		c.hi.Store(key.hi | uint64(n)<<60)
+		e.added()
 	}
 	return ids
 }
@@ -584,6 +596,7 @@ func (e *encoder) cachedPiece(s string, part uint64, ids []int32) []int32 {
 				copy(c.text[:], s)
 				copy(c.ids[:], ids[old:])
 				c.ready.Store(size | uint32(k)<<8)
+				e.added()
 			}
 			return ids
 		}
@@ -594,10 +607,28 @@ func (e *encoder) cachedPiece(s string, part uint64, ids []int32) []int32 {
 			at -= slots
 		}
 	}
-	if e.tables.misfits.Add(1) == int64(len(e.tables.pairs)/16) {
-		e.pieces.replace(e.tables)
-	}
+	e.pressed()
 	return e.encodeUncached(s, part, ids)
+}
+
+// added counts an entry of the small tables.
+func (e *encoder) added() {
+	if len(e.tables.pairs) == initialPairs {
+		e.pressed()
+	}
+}
+
+// pressed replaces tables that reach their limit. Tables that were replaced
+// get no better, so the encoder moves on to the new ones.
+func (e *encoder) pressed() {
+	t := e.tables
+	if t.pressure.Add(1) == t.limit() {
+		e.pieces.replace(t)
+	}
+	if e.pieces.tables.Load() != t {
+		t.release()
+		e.tables = e.pieces.acquire()
+	}
 }
 
 func (e *encoder) encodeUncached(s string, part uint64, ids []int32) []int32 {
