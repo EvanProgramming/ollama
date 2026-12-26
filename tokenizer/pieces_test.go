@@ -405,9 +405,9 @@ func TestShortPieceOverflow(t *testing.T) {
 			t.Fatalf("got IDs %v for %q", got, word)
 		}
 	}
-	hash := maphash.String(tok.pieces.seed, word)
 	long := tok.pieces.tables.Load().long
-	if long[hash%uint64(len(long))].ready.Load() == 0 {
+	at, _ := longSlot(maphash.String(tok.pieces.seed, word), uint64(len(long)))
+	if long[at].ready.Load() == 0 {
 		t.Fatal("word never reached the long cache")
 	}
 }

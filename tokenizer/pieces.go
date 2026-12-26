@@ -56,6 +56,14 @@ func (p piecePairs) at(hash uint64) *[2]pieceEntry {
 	return &p[i]
 }
 
+// longSlot scales a hash to one of n long entries, and to the step to the
+// next one to try. Dividing by a length that isn't constant costs more.
+func longSlot(hash, n uint64) (at, step uint64) {
+	at, _ = bits.Mul64(hash, n)
+	step, _ = bits.Mul64(hash*0x9e3779b97f4a7c15, n-1)
+	return at, step + 1
+}
+
 // Words up to 15 bytes use a packed key. Longer words and collisions
 // use the second table, with exact byte checks. Both arrays are pointer-free.
 type pieceTables struct {
@@ -560,13 +568,14 @@ func (e *encoder) cachedPiece(s string, part uint64, ids []int32) []int32 {
 	if len(s) == 0 || len(s) > len(longEntry{}.text) {
 		return e.encodeUncached(s, part, ids)
 	}
-	hash := maphash.String(e.pieces.seed, s)
+	long := e.tables.long
+	slots := uint64(len(long))
 	size := uint32(len(s)) | uint32(part>>56)
-	// An odd step avoids clustering and visits distinct slots even when
-	// many identifiers share the same initial bucket.
-	step := hash>>32 | 1
+	// A step of its own for each word avoids clustering when many
+	// identifiers share the same first entry.
+	at, step := longSlot(maphash.String(e.pieces.seed, s), slots)
 	for range 16 {
-		c := &e.tables.long[hash%uint64(len(e.tables.long))]
+		c := &long[at]
 		n := c.ready.Load()
 		if n == 0 {
 			old := len(ids)
@@ -581,7 +590,9 @@ func (e *encoder) cachedPiece(s string, part uint64, ids []int32) []int32 {
 		if n&0xff == size && s == string(c.text[:len(s)]) {
 			return append(ids, c.ids[:n>>8]...)
 		}
-		hash += step
+		if at += step; at >= slots {
+			at -= slots
+		}
 	}
 	if e.tables.misfits.Add(1) == int64(len(e.tables.pairs)/16) {
 		e.pieces.replace(e.tables)
