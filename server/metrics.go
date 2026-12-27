@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -19,7 +20,19 @@ func (s *Server) MetricsHandler(c *gin.Context) {
 	}
 }
 
+func isInferenceRoute(method, path string) bool {
+	switch path {
+	case "/api/generate", "/api/chat", "/api/embed", "/api/embeddings":
+		return true
+	default:
+		return method == http.MethodPost && strings.HasPrefix(path, "/v1/")
+	}
+}
+
 func (s *Server) measureRequest(c *gin.Context) {
+	if !isInferenceRoute(c.Request.Method, c.FullPath()) {
+		return
+	}
 	ctx, req := s.metrics.Start(c.Request.Context())
 	c.Request = c.Request.WithContext(ctx)
 	status := http.StatusInternalServerError
